@@ -157,12 +157,29 @@ struct SystemColor: View {
     @State private var status = "Not loaded"
     @State private var ogdata: Data?
     @State private var parsedentries: [carcolorentry] = []
-    
-    let syspath = "/System/Library/PrivateFrameworks/CoreUI.framework/DesignLibrary-iOS.bundle/iOSRepositories/DarkStandard.car"
+    @State private var carfiles: [String] = []
+    @State private var selectedfile: String = ""
+    @Environment(\.colorScheme) private var colorscheme
+
+    static let repodir = "/System/Library/PrivateFrameworks/CoreUI.framework/DesignLibrary-iOS.bundle/iOSRepositories"
+
+    var syspath: String {
+        SystemColor.repodir + "/" + selectedfile
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("Appearance", selection: $selectedfile) {
+                        ForEach(carfiles, id: \.self) { f in
+                            Text(f.replacingOccurrences(of: ".car", with: "")).tag(f)
+                        }
+                    }
+                } footer: {
+                    Text("Light and dark mode use separate color files!")
+                }
+
                 Section {
                     ForEach(entries.indices, id: \.self) { i in
                         let e = entries[i]
@@ -243,11 +260,32 @@ struct SystemColor: View {
                     Image(systemName: "checkmark.circle.fill")
                 }
             }
-            .onAppear(perform: load)
+            .onAppear {
+                if carfiles.isEmpty { discoverfiles() }
+                load()
+            }
+            .onChange(of: selectedfile) { _ in
+                load()
+            }
         }
     }
 
+    func discoverfiles() {
+        let found = (try? FileManager.default.contentsOfDirectory(atPath: SystemColor.repodir))?
+            .filter { $0.hasSuffix(".car") }
+            .sorted() ?? []
+        carfiles = found.isEmpty ? ["DarkStandard.car", "LightStandard.car"] : found
+
+        let preferred = colorscheme == .dark ? "DarkStandard.car" : "LightStandard.car"
+        selectedfile = carfiles.contains(preferred) ? preferred : (carfiles.first ?? preferred)
+    }
+
     func load() {
+        guard !selectedfile.isEmpty else { return }
+        entries = []
+        parsedentries = []
+        ogdata = nil
+
         let path = syspath
         let url = URL(fileURLWithPath: path)
 
@@ -283,6 +321,11 @@ struct SystemColor: View {
     func apply() {
         guard var original = ogdata else {
             status = "No original data"
+            return
+        }
+
+        guard parsedentries.count == entries.count else {
+            status = "Colors out of sync, reload and try again"
             return
         }
 
