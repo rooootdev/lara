@@ -31,6 +31,16 @@ func hasmie() -> Bool {
 
 func isunsupported() -> Bool {
     let v = ProcessInfo.processInfo.operatingSystemVersion
+
+#if LARA_ENABLE_TERMINUS_BACKEND
+    // Exact Terminus profiles only: iPhone18,1/18,2 on iOS 27.0.1.
+    // Build (24A446) is re-checked natively in terminus_is_exact_profile()
+    // before ds_run routes to Terminus; never blanket-allow iOS 27/A19.
+    if (devicemachine() == "iPhone18,1" || devicemachine() == "iPhone18,2")
+        && v.majorVersion == 27 && v.minorVersion == 0 && v.patchVersion == 1 {
+        return isdebugged()
+    }
+#endif
     
     if v.majorVersion < 16 {
         return true
