@@ -1,0 +1,57 @@
+# Codemagic workflow: unsigned (no Apple certificate / provisioning
+# profile) lara IPA for sideloading, built from this branch.
+#
+# Terminus backend: intentionally NOT enabled here.
+# LARA_ENABLE_TERMINUS_BACKEND defaults to 0 and the Terminus sources
+# (sources/krw, sources/kaslr, resources/*.hwx, incl. krw.h) are not
+# vendored in this branch yet, so setting it to 1 would fail to compile
+# (see TERMINUS_BACKEND.md). Once those sources are vendored into the
+# lara target, enable it by adding to the xcodebuild invocation below:
+#   GCC_PREPROCESSOR_DEFINITIONS='$(inherited) LARA_ENABLE_TERMINUS_BACKEND=1'
+#   SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) LARA_ENABLE_TERMINUS_BACKEND'
+# Until then this IPA contains the Terminus stubs only and uses the
+# existing DarkSword path, exactly like a default local build.
+#
+# The ldid step mirrors scripts/build_ipa.sh (upstream CI): it
+# pseudo-signs the main executable with Config/lara.entitlements so the
+# private entitlements survive packaging. No Apple signing identity is
+# used; re-sign with your sideloading tool of choice.
+
+workflows:
+  lara-unsigned-ipa:
+    name: lara unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Install ldid
+        script: |
+          brew install ldid
+      - name: Build unsigned IPA
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          rm -rf build DerivedData
+          mkdir -p build/Payload
+          xcodebuild \
+            -project lara.xcodeproj \
+            -scheme lara \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/DerivedData" \
+            clean build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGNING_ALLOWED=NO
+          APP_PATH="$PWD/DerivedData/Build/Products/Release-iphoneos/lara.app"
+          test -d "$APP_PATH"
+          cp -R "$APP_PATH" build/Payload/
+          rm -rf build/Payload/lara.app/_CodeSignature \
+                 build/Payload/lara.app/embedded.mobileprovision
+          ldid -SConfig/lara.entitlements build/Payload/lara.app/lara
+          (cd build && zip -qry lara.ipa Payload)
+          ls -lh build/lara.ipa
+    artifacts:
+      - build/*.ipa
