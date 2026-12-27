@@ -11,6 +11,7 @@ struct proc: Identifiable {
     let id = UUID()
     let name: String
     let bundle: String
+    let executable: String
     let path: String
     let icon: UIImage?
 }
@@ -20,6 +21,7 @@ struct JitView: View {
     @State private var query = ""
     @State private var allprocs: [proc] = []
     @State private var enablingbid: String? = nil
+    @State private var status: String? = nil
 
     private var filteredprocs: [proc] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,6 +42,14 @@ struct JitView: View {
                             .foregroundColor(.secondary)
                     } header: {
                         Text("Status")
+                    }
+                }
+
+                if let status {
+                    Section {
+                        Text(status)
+                    } header: {
+                        Text("Last Result")
                     }
                 }
 
@@ -86,7 +96,7 @@ struct JitView: View {
                                 Spacer()
 
                                 Button {
-                                    enablejit(bundleID: proc.bundle)
+                                    enablejit(proc)
                                 } label: {
                                     if enablingbid == proc.bundle {
                                         ProgressView()
@@ -94,12 +104,12 @@ struct JitView: View {
                                         Text("Enable")
                                     }
                                 }
-                                .disabled(enablingbid != nil || !mgr.dsready)
+                                .disabled(enablingbid != nil || !mgr.dsready || mgr.rcrunning)
                             }
                         }
                     }
                 } footer: {
-                    Text("Only works on apps with the `get-task-allow` entitlement.")
+                    Text("Opens the app and enables JIT until it is closed. Only works on apps with the `get-task-allow` entitlement (signed with a development certificate).")
                 }
             }
             .navigationTitle("LaraJIT")
@@ -165,57 +175,120 @@ struct JitView: View {
         }
     }
 
-    private func enablejit(bundleID: String) {
-        guard enablingbid == nil else { return }
-        guard mgr.dsready else {
-	            globallogger.log("kernel r/w not ready")
-	            return
-	        }
+    private func enablejit(_ app: proc) {
+        guard enablingbid == nil, mgr.dsready, !mgr.rcrunning else { return }
 
-	        enablingbid = bundleID
-	        globallogger.log("(jit) enabling for \(bundleID)...")
+        enablingbid = app.bundle
+        status = nil
+        globallogger.log("(jit) enabling for \(app.bundle)...")
 
-	        let runenable: () -> Void = {
-				guard let sbProc = mgr.sbProc else {
-					globallogger.log("(jit) error: sbProc is nil")
-					DispatchQueue.main.async { enablingbid = nil }
-					return
-				}
+        // Opening the app sends lara to the background; it must keep running while attached.
+        let startedka = !kaenabled
+        if startedka { toggleka() }
+        var bgtask = UIBackgroundTaskIdentifier.invalid
+        let endbgtask = {
+            guard bgtask != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(bgtask)
+            bgtask = .invalid
+        }
+        bgtask = UIApplication.shared.beginBackgroundTask(withName: "jit", expirationHandler: endbgtask)
 
-				DispatchQueue.global(qos: .userInitiated).async {
-					let err: Int32 = bundleID.withCString { (cStr: UnsafePointer<Int8>) -> Int32 in
-						return enable_jit(sbProc, cStr)
-					}
+        let done: (String) -> Void = { message in
+            finish(message)
+            if startedka && kaenabled { toggleka() }
+            endbgtask()
+        }
 
-					DispatchQueue.main.async {
-						if err == 0 {
-							globallogger.log("(jit) enabled for \(bundleID)")
-						} else {
-							globallogger.log("(jit) error enabling for \(bundleID)!")
-						}
-						enablingbid = nil
-					}
-				}
-			}
-
-	        if mgr.rcrunning {
-	            runenable()
-	        } else {
-	            mgr.rcinit(process: "SpringBoard", migbypass: false) { success in
-	                if success {
-	                    runenable()
-	                } else {
-	                    globallogger.log("(jit) rcinit failed")
-	                    enablingbid = nil
-	                }
-	            }
+        withsession(done) { sbProc in
+            launchandattach(app, sbProc, retry: true, done: done)
         }
     }
-        
+
+    // Calls ready on the main thread with a working SpringBoard session, reconnecting if
+    // the old one died (rcready stays true after a respring).
+    private func withsession(_ done: @escaping (String) -> Void, ready: @escaping (RemoteCall) -> Void) {
+        let connect = {
+            mgr.rcinit(process: "SpringBoard", migbypass: false) { success in
+                if success, let sbProc = mgr.sbProc {
+                    ready(sbProc)
+                } else {
+                    done("RemoteCall init failed: \(mgr.rcLastError ?? "unknown error"). Respring and try again.")
+                }
+            }
+        }
+
+        guard mgr.rcready, let sbProc = mgr.sbProc else {
+            connect()
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let alive = sbProc.isAlive()
+            DispatchQueue.main.async {
+                if alive {
+                    ready(sbProc)
+                } else {
+                    globallogger.log("(jit) RemoteCall session is dead, reconnecting...")
+                    if mgr.rcready {
+                        mgr.rcdestroy { connect() }
+                    } else {
+                        connect()
+                    }
+                }
+            }
+        }
+    }
+
+    private func launchandattach(_ app: proc, _ sbProc: RemoteCall, retry: Bool, done: @escaping (String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            // The app must be in the foreground: a suspended app can't be detached from.
+            if launch_app(app.bundle) != 0 {
+                globallogger.log("(jit) couldn't open \(app.bundle), trying anyway")
+            }
+            let err = enable_jit(sbProc, app.executable, app.path)
+
+            DispatchQueue.main.async {
+                if err == ESTALE && retry {
+                    withsession(done) { launchandattach(app, $0, retry: false, done: done) }
+                } else {
+                    done(describe(err, app: app))
+                }
+            }
+        }
+    }
+
+    private func finish(_ message: String) {
+        globallogger.log("(jit) \(message)")
+        status = message
+        enablingbid = nil
+    }
+
+    private func describe(_ err: Int32, app: proc) -> String {
+        switch err {
+        case 0:
+            return "JIT enabled for \(app.name)."
+        case ESRCH:
+            return "\(app.name) isn't running. Open it, then try again."
+        case ESTALE:
+            return "Lost the RemoteCall connection to SpringBoard. Respring, run the exploit again and retry."
+        case EPERM, EACCES:
+            return "iOS refused to attach to \(app.name) (error \(err)). Check that it has get-task-allow."
+        case ENOTSUP:
+            return "Attached to \(app.name), but iOS didn't mark it as debugged. Check that it has get-task-allow."
+        case EBUSY:
+            return "\(app.name) is being debugged or didn't respond. Force quit it and try again."
+        case EIO:
+            return "Attached to \(app.name), but couldn't confirm that JIT is on."
+        default:
+            return "Failed for \(app.name): \(String(cString: strerror(err))) (\(err))"
+        }
+    }
+
     func addapp(atPath apppath: String, to apps: inout [proc]) {
         let infopath = apppath + "/Info.plist"
         var name = (apppath as NSString).lastPathComponent
         var bundle = "unknown"
+        var executable = (name as NSString).deletingPathExtension
         var icon: UIImage? = nil
         
         if let info = NSDictionary(contentsOfFile: infopath) {
@@ -228,6 +301,10 @@ struct JitView: View {
             
             if let bid = info["CFBundleIdentifier"] as? String {
                 bundle = bid
+            }
+
+            if let exec = info["CFBundleExecutable"] as? String {
+                executable = exec
             }
             
             if let icons = info["CFBundleIcons"] as? [String: Any],
@@ -248,6 +325,6 @@ struct JitView: View {
         }
         
         let finalicon = icon ?? UIImage(named: "unknown")
-        apps.append(proc(name: name, bundle: bundle, path: apppath, icon: finalicon))
+        apps.append(proc(name: name, bundle: bundle, executable: executable, path: apppath, icon: finalicon))
     }
 }

@@ -49,6 +49,9 @@ struct SettingsView: View {
     @AppStorage("fmRecursiveSearch") private var fmRecursiveSearch: Bool = false
     
     @AppStorage("rcDockUnlimited") private var rcDockUnlimited: Bool = false
+
+    @AppStorage("lara.a18_wired_mb") private var a18WiredMB: Int = 2048
+    private var isA18: Bool { devicemachine().hasPrefix("iPhone17,") }
     
     var body: some View {
         NavigationStack {
@@ -67,6 +70,19 @@ struct SettingsView: View {
                     .pickerStyle(.segmented)
                     
                     NavigationLink("Modify Offsets", destination: OffsetManagementView())
+                }
+
+                if isA18 {
+                    Section(header: HeaderLabel(text: "A18 Exploit", icon: "memorychip"),
+                            footer: Text("A18 devices use a memory-heavy exploit path. If the exploit crashes the app (jetsam), lower this. If it gets stuck searching, a higher value can help. Changes apply on the next Run Exploit.")) {
+                        Picker("Wired memory", selection: $a18WiredMB) {
+                            Text("512 MB").tag(512)
+                            Text("1 GB").tag(1024)
+                            Text("1.5 GB").tag(1536)
+                            Text("2 GB (default)").tag(2048)
+                        }
+                        .pickerStyle(.menu)
+                    }
                 }
                 
                 // kernelcache
